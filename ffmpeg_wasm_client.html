@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cortar video en el navegador (ffmpeg.wasm)</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <!-- Bundle UMD que expone FFmpegWASM (usamos archivos locales para evitar CORS en workers) -->
+  <script src="./ffmpeg.js"></script>
+  <style>
+    body {
+      background: radial-gradient(circle at 20% 20%, #162447 0, #0b132b 25%, #0b132b 100%);
+      min-height: 100vh;
+      color: #e9eef6;
+    }
+    .card {
+      border: none;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.35rem 0.8rem;
+      border-radius: 999px;
+      background: rgba(233, 238, 246, 0.1);
+      color: #e9eef6;
+      border: 1px solid rgba(233, 238, 246, 0.15);
+    }
+    #preview {
+      max-width: 100%;
+      border-radius: 0.6rem;
+      border: 1px solid rgba(233, 238, 246, 0.15);
+      background: rgba(0,0,0,0.4);
+    }
+    #log {
+      white-space: pre-line;
+      height: 200px;
+      overflow: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="container py-5">
+    <div class="d-flex justify-content-between align-items-start flex-wrap gap-3 mb-4">
+      <div>
+        <div class="pill mb-2">
+          <span class="badge text-bg-light text-dark">Client-side</span>
+          <span class="small">ffmpeg.wasm • sin subir videos</span>
+        </div>
+        <h1 class="fw-bold mb-2">Cortar video en el navegador</h1>
+        <p class="text-light-emphasis mb-0">Procesa localmente con ffmpeg.wasm. Sirve este archivo desde un servidor local (ej: <code>python -m http.server 8000</code>), no con <code>file://</code>, para evitar CORS.</p>
+      </div>
+    </div>
+
+    <div class="row g-4">
+      <div class="col-lg-4">
+        <div class="card bg-dark text-light">
+          <div class="card-body">
+            <h5 class="card-title mb-3">Archivo y segmentos</h5>
+            <div class="mb-3">
+              <label class="form-label" for="file">Archivo MP4</label>
+              <input type="file" class="form-control" id="file" accept="video/mp4">
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="minutes">Minutos por segmento</label>
+              <input type="number" class="form-control" id="minutes" min="0.1" step="0.1" value="4">
+            </div>
+            <button id="cut" class="btn btn-primary w-100">Cortar y generar ZIP</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-lg-8">
+        <div class="card bg-dark text-light mb-3">
+          <div class="card-body">
+            <h5 class="card-title mb-3">Vista previa</h5>
+            <video id="preview" controls muted class="w-100" height="260"></video>
+          </div>
+        </div>
+
+        <div class="card bg-dark text-light mb-3">
+          <div class="card-body">
+            <h5 class="card-title mb-3">Estado</h5>
+            <div id="log" class="form-control bg-dark text-light border-secondary-subtle"></div>
+          </div>
+        </div>
+
+        <div class="card bg-dark text-light">
+          <div class="card-body">
+            <h5 class="card-title mb-3">Descargas</h5>
+            <div id="links" class="list-group"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="container text-center text-secondary-emphasis pb-4">
+    <small style="color: #828385d1">Desarrolado con  <span style="color:#9aa0aa;">&#10084;</span> por <a class="link-secondary" href="https://24bytes.pro/" target="_blank" rel="noreferrer">24 bytes</a></small>
+  </div>
+
+  <script>
+    // El bundle UMD expone FFmpegWASM con la clase FFmpeg (no createFFmpeg).
+    const FF = window.FFmpegWASM || window.FFmpeg;
+    if (!FF || !FF.FFmpeg) {
+      alert("No se pudo cargar ffmpeg.wasm. Verifica la conexión y recarga la página.");
+      throw new Error("ffmpeg.wasm no cargó");
+    }
+
+    const ffmpeg = new FF.FFmpeg();
+    // fetchFile manual (no viene en el UMD).
+    const fetchFile = async (file) => new Uint8Array(await file.arrayBuffer());
+
+    const logEl = document.getElementById("log");
+    const linksEl = document.getElementById("links");
+    const videoEl = document.getElementById("preview");
+    const minutesEl = document.getElementById("minutes");
+    const fileEl = document.getElementById("file");
+
+    let loaded = false;
+    let fileBuffer = null;
+    let durationSeconds = null;
+    let fileName = null;
+
+    const log = (msg) => {
+      logEl.textContent += msg + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+
+    fileEl.addEventListener("change", () => {
+      const file = fileEl.files?.[0];
+      if (!file) return;
+      fileName = file.name.replace(/\s+/g, "_");
+      const url = URL.createObjectURL(file);
+      videoEl.src = url;
+      videoEl.onloadedmetadata = () => {
+        durationSeconds = videoEl.duration;
+        log(`Video: ${fileName} (${(durationSeconds / 60).toFixed(2)} min)`);
+      };
+      fetchFile(file).then((buf) => { fileBuffer = buf; });
+    });
+
+    document.getElementById("cut").addEventListener("click", async () => {
+      linksEl.innerHTML = "";
+      if (!fileBuffer || !durationSeconds) {
+        alert("Selecciona un MP4 primero.");
+        return;
+      }
+      const minutes = parseFloat(minutesEl.value);
+      if (!(minutes > 0)) {
+        alert("Minutos debe ser mayor a 0.");
+        return;
+      }
+      const segmentSeconds = minutes * 60;
+
+      if (!loaded) {
+        log("Cargando ffmpeg.wasm (puede tardar)...");
+        await ffmpeg.load();
+        loaded = true;
+      }
+
+      log("Escribiendo archivo en FS virtual...");
+      // Clonar el buffer para evitar problemas de transferencia de ArrayBuffer.
+      const inputCopy = new Uint8Array(fileBuffer);
+      await ffmpeg.writeFile("input.mp4", inputCopy);
+
+      const autoDownload = false; // ya no se usa descarga individual
+      const zip = new JSZip();
+
+      const totalSegments = Math.ceil(durationSeconds / segmentSeconds);
+      log(`Dividiendo en ${totalSegments} segmentos de ~${minutes} min.`);
+
+      for (let i = 0; i < totalSegments; i++) {
+        const start = i * segmentSeconds;
+        const remaining = Math.max(durationSeconds - start, 0);
+        const clipDur = Math.min(segmentSeconds, remaining);
+        const outName = `${i + 1}.0_${fileName}_parte_${i + 1}_de_${totalSegments}.mp4`;
+
+        log(`Segmento ${i + 1}/${totalSegments}: inicio ${start.toFixed(2)}s, duración ${clipDur.toFixed(2)}s`);
+        await ffmpeg.exec([
+          "-ss", start.toString(),
+          "-t", clipDur.toString(),
+          "-i", "input.mp4",
+          "-c", "copy",
+          outName
+        ]);
+        const data = await ffmpeg.readFile(outName);
+        const blob = new Blob([data.buffer], { type: "video/mp4" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = outName;
+        a.textContent = `Descargar ${outName}`;
+        linksEl.appendChild(a);
+
+        if (autoDownload) {
+          a.click();
+        }
+
+        zip.file(outName, data);
+      }
+
+      log("Generando ZIP...");
+      const zipBlob = await zip.generateAsync({ type: "blob" });
+      const zipUrl = URL.createObjectURL(zipBlob);
+      const zipName = `${fileName}_segmentos.zip`;
+      const zipLink = document.createElement("a");
+      zipLink.href = zipUrl;
+      zipLink.download = zipName;
+      zipLink.textContent = `Descargar ${zipName}`;
+      linksEl.appendChild(zipLink);
+      zipLink.click();
+
+      log("Listo. Descarga tus segmentos arriba.");
+    });
+  </script>
+</body>
+</html>
